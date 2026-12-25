@@ -14,14 +14,15 @@ from pyspark.sql import functions as F
 
 from dbx_flame.context.config import EventTimeConfig, SchemaEvolution
 from dbx_flame.mechanics.exports import exports_in, log_processed
-from dbx_flame.pipelines.enrichment import RECORD_HASH, SOURCE
+from dbx_flame.mechanics.versions import last_commit, table_version
+from dbx_flame.pipelines.enrichment import RECORD_HASH
 from dbx_flame.policies.platform import PlatformPolicy, violate
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from datetime import datetime
 
-    from pyspark.sql import Column, DataFrame, Row, SparkSession
+    from pyspark.sql import Column, DataFrame, Row
 
     from dbx_flame.context.context import Context
     from dbx_flame.observability.kpi import Kpi
@@ -325,26 +326,13 @@ def log_rows_written(ctx: Context, event: Kpi, source: str) -> None:
     Counting the batch would mean a second pass over the source; the table's last
     commit already knows exactly how many rows landed.
     """
-    commit = _last_commit(ctx.spark, ctx.target_table)
+    commit = last_commit(ctx.spark, ctx.target_table)
     metrics = (commit["operationMetrics"] or {}) if commit else {}
     written = metrics.get("numOutputRows") or metrics.get("numTargetRowsInserted") or 0
 
     ctx.logger.kpi(
         name=event, total=int(written), description=f"{source} wrote to {ctx.target_table}"
     )
-
-
-def table_version(spark: SparkSession, table: str) -> int | None:
-    """The table's current Delta version, or None when it doesn't exist yet."""
-    if not spark.catalog.tableExists(table):
-        return None
-    commit = _last_commit(spark, table)
-    return commit["version"] if commit else None
-
-
-def _last_commit(spark: SparkSession, table: str) -> Row | None:
-    history = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").collect()
-    return history[0] if history else None
 
 
 def step_start(ctx: Context) -> int:
@@ -375,13 +363,14 @@ def record_step(
     if after is None:
         return
 
-    log_processed(ctx, writer, after, ctx.source_table, exports_in(rows))
-    if deletes is not None:
-        log_processed(ctx, writer, after, ctx.deletes_table, exports_in(deletes))
+    # Listed once for both kinds of record: the rows can be a query on a foreign database.
+    taken = exports_in(rows)
+    deleted = exports_in(deletes) if deletes is not None else {}
+    log_processed(ctx, writer, after, ctx.source_table, taken)
+    log_processed(ctx, writer, after, ctx.deletes_table, deleted)
     if _rows_changed(ctx, before, after):
-        _log_sources(ctx, rows, mode, Feed.UPDATES, writer, after)
-        if deletes is not None:
-            _log_sources(ctx, deletes, StepMode.MERGE, Feed.DELETES, writer, after)
+        _log_sources(ctx, taken, mode, Feed.UPDATES, writer, after)
+        _log_sources(ctx, deleted, StepMode.MERGE, Feed.DELETES, writer, after)
     ctx.logger.flush()
 
 
@@ -401,12 +390,15 @@ def _changed(commit: Row) -> bool:
 
 
 def _log_sources(
-    ctx: Context, rows: DataFrame, mode: StepMode, feed: Feed, writer: str, version: int
+    ctx: Context,
+    exports: dict[datetime, list[str]],
+    mode: StepMode,
+    feed: Feed,
+    writer: str,
+    version: int,
 ) -> None:
-    assert SOURCE in rows.columns  # guaranteed by provenance, stamped where data enters
     verb = ctx.config.output.verb.value
-    sources = sorted(row[0] for row in rows.select(SOURCE).distinct().collect())
-    for source in sources:
+    for source in sorted({source for sources in exports.values() for source in sources}):
         ctx.logger.info(
             name=STEP_PROMOTED,
             source=writer,

@@ -208,9 +208,10 @@ The platform policies, named as the audit row a violation writes:
 | `export_row_count_mismatch` | an exported file holds a different number of rows than its pinned table version. It fails that object, and the export run fails after it attempts the rest ([09_export.md](09_export.md)) |
 | `malformed_table` | a source table carries one of `__SOURCE` and `__EXPORT_DATE` but not the other |
 | `unstamped_table` | a checkpoint or watermark read meets a table with neither: only `full_read` or `delta_read` may stamp one |
+| `unversioned_source` | a watermark read meets a view, which has no version to pin the run to |
 | `stamped_table` | a `full_read` or `delta_read` meets a table we stamped, whose exports it would stamp again |
 
-The last three run on the table origin's read, before anything is read from it, and apply
+The last four run on the table origin's read, before anything is read from it, and apply
 to its deletes table too ([02_config_schema.md](02_config_schema.md) has the full rule).
 
 `event_time_invalid` covers `output.event_time`, `output.dedup.order_by` and, on
@@ -221,7 +222,7 @@ skip an update or let dedup keep an arbitrary row.
 Each check runs where its data is first available. For a batch, the order is:
 
 ```
-read (malformed_table · unstamped_table · stamped_table · anchor_*) → unstamped_file → prepare()
+read (malformed_table · unstamped_table · stamped_table · unversioned_source · anchor_*) → unstamped_file → prepare()
   → event_time_invalid → dedup → user policies (DQX) → writer
 ```
 

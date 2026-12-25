@@ -8,6 +8,7 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
+from pyspark.sql import functions as F
 
 from dbx_flame.context.config import (
     DeletesConfig,
@@ -21,13 +22,14 @@ from dbx_flame.context.config import (
     Verb,
 )
 from dbx_flame.context.context import Context, RunIdentity
+from dbx_flame.mechanics.versions import table_version
 from dbx_flame.output.delta import complete_delta
 from dbx_flame.output.delta.append import AppendWriter
 from dbx_flame.output.delta.complete_delta import CompleteDeltaWriter
 from dbx_flame.output.delta.full import FullWriter
 from dbx_flame.output.delta.scd2 import Scd2Writer
 from dbx_flame.output.delta.upsert import UpsertWriter
-from dbx_flame.output.mechanics import table_version
+from dbx_flame.output.mechanics import StepMode, record_step
 from dbx_flame.pipelines.enrichment import _record_hash
 
 RUN = RunIdentity(
@@ -389,3 +391,21 @@ def test_a_snapshot_that_died_mid_step_is_not_recorded(spark, database, monkeypa
         CompleteDeltaWriter().write(_exports(spark, [("A", "v1", 1), ("A", "v2", 2)]), ctx)
 
     assert _processed(ctx) == [(_stamp(1), 0, [_file(1)])]
+
+
+def test_the_audit_records_of_a_step_read_its_batch_once(spark, database):
+    """The batch can be a query on somebody else's database, so each read is load on it."""
+    ctx = _ctx(spark, database, Verb.APPEND)
+    batch = _exports(spark, [("A", "v1", 1)])
+    batch.write.format("delta").saveAsTable(ctx.target_table)
+    reads = spark.sparkContext.accumulator(0)
+
+    def read(source):
+        reads.add(1)
+        return source
+
+    counted = batch.withColumn("__SOURCE", F.udf(read)("__SOURCE"))
+    record_step(ctx, -1, counted, StepMode.APPEND, "test")
+
+    assert len(_steps(ctx)) == len(_processed(ctx)) == 1
+    assert reads.value == 1

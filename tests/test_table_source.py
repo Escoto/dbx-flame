@@ -22,8 +22,8 @@ from dbx_flame.context.config import (
 )
 from dbx_flame.context.context import Context, RunIdentity
 from dbx_flame.mechanics.exports import log_processed
+from dbx_flame.mechanics.versions import table_version
 from dbx_flame.observability.audit_logger import AuditLogger
-from dbx_flame.output.mechanics import table_version
 from dbx_flame.pipelines.table_source import DEFAULT_WATERMARK, TableSource
 from dbx_flame.policies.platform import PlatformPolicyViolation
 
@@ -727,3 +727,44 @@ def test_a_record_the_restore_kept_still_counts(spark, database):
     spark.sql(f"RESTORE TABLE `{database}`.`SUBJECTS` TO VERSION AS OF 0")
 
     assert _ids(TableSource().read(ctx)) == []
+
+
+# --- a watermark read is pinned to one version of each table (gh #84) --------
+
+
+def test_both_feeds_are_read_as_they_were_at_the_first_read_of_the_run(spark, database):
+    """The writer reads the deletes itself, later than the updates; rows landing between
+    the two reads, or before a frame is evaluated again, belong to the next run."""
+    _write(spark, database, "UPDATES", [("1", JAN[0])])
+    _write(spark, database, "DELETES", [("8", JAN[0])])
+    ctx = _context(spark, database, IncrementStrategy.WATERMARK, deletes="DELETES")
+    updates = TableSource().read(ctx)
+
+    _append(spark, database, "UPDATES", [("2", JAN[1])])
+    _append(spark, database, "DELETES", [("9", JAN[1])])
+
+    assert _ids(updates) == ["1"]
+    assert _ids(TableSource().read_deletes(ctx)) == ["8"]
+
+
+@pytest.mark.parametrize("viewed", ["UPDATES", "DELETES"])
+def test_a_watermark_read_refuses_a_view(spark, database, viewed):
+    """A view has no version to pin, so what a run records could differ from what it merged."""
+    for table in ("UPDATES", "DELETES"):
+        _write(spark, database, table, [("1", JAN[0])])
+    spark.sql(f"ALTER TABLE `{database}`.`{viewed}` RENAME TO `{database}`.`BRONZE`")
+    spark.sql(f"CREATE VIEW `{database}`.`{viewed}` AS SELECT * FROM `{database}`.`BRONZE`")
+    ctx = _context(spark, database, IncrementStrategy.WATERMARK, deletes="DELETES")
+
+    with pytest.raises(PlatformPolicyViolation, match="unversioned_source: .*is a view"):
+        TableSource().read(ctx)
+
+    assert ctx.logger.error.call_args.kwargs["name"] == "unversioned_source"
+
+
+def test_a_full_read_still_takes_a_view_we_did_not_create(spark, database):
+    _foreign(spark, database, "FOREIGN", [("1", "a")])
+    spark.sql(f"CREATE VIEW `{database}`.`UPDATES` AS SELECT * FROM `{database}`.`FOREIGN`")
+    ctx = _context(spark, database, IncrementStrategy.FULL_READ)
+
+    assert _ids(TableSource().read(ctx)) == ["1"]

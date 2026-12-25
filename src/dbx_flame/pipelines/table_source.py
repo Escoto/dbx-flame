@@ -11,6 +11,7 @@ from pyspark.sql.types import DateType, TimestampNTZType, TimestampType
 
 from dbx_flame.context.config import IncrementStrategy
 from dbx_flame.mechanics.exports import EXPORT_SKIPPED, newest_promoted
+from dbx_flame.mechanics.versions import at_version, table_version
 from dbx_flame.pipelines.enrichment import (
     ANCHOR_DT,
     EXPORT_DATE,
@@ -124,6 +125,32 @@ def _require_stamped(ctx: Context, table: str) -> None:
             f"{table} carries none of {_MARKERS}: a table we didn't create can only be "
             "read with source.increment_strategy=full_read or delta_read",
         )
+
+
+def _require_versioned(ctx: Context, table: str) -> None:
+    """A view has no version of its own to pin a watermark read to."""
+    if "VIEW" in ctx.spark.catalog.getTable(table).tableType:
+        violate(
+            ctx.logger,
+            PlatformPolicy.UNVERSIONED_SOURCE,
+            _SOURCE,
+            f"{table} is a view: a watermark read is pinned to one version of its source, "
+            "so name the table behind the view instead",
+        )
+
+
+def _pinned(ctx: Context, table: str) -> DataFrame:
+    """The table at the version this run first read it at.
+
+    A frame is a query, evaluated again by the policy checks, the merge and the audit
+    records. Unpinned, an export that lands between two of them is recorded as taken
+    without having been merged, and every later run skips it.
+    """
+    if table not in ctx.source_versions:
+        version = table_version(ctx.spark, table)
+        assert version is not None  # its columns were read just before
+        ctx.source_versions[table] = version
+    return at_version(ctx.spark, table, ctx.source_versions[table])
 
 
 def _require_anchor(ctx: Context, table: str) -> None:
@@ -251,9 +278,10 @@ class TableSource:
         lexicographically ("M/d/yyyy"), and would hide the column from file skipping.
         """
         _require_stamped(ctx, table)
+        _require_versioned(ctx, table)
         _require_anchor(ctx, table)
         watermark = self._watermark_for(ctx)
-        return ctx.spark.table(table).filter(F.col(_anchor_column(ctx)) > F.lit(watermark))
+        return _pinned(ctx, table).filter(F.col(_anchor_column(ctx)) > F.lit(watermark))
 
     def _watermark_for(self, ctx: Context) -> datetime:
         if self._watermark is None:

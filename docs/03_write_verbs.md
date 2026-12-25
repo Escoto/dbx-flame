@@ -131,6 +131,8 @@ Note: SCD2 collapses to *latest per key within the processed increment* (step 2)
 
 An export that changes nothing writes no row, so the watermark doesn't pass it. Each step therefore also leaves one `export_processed` audit record for every export it took from each source table, changed rows or not (§8). A watermark read looks up its pending exports in those records, skips the ones already taken, and logs each as `export_skipped`. The check reads the pending `__EXPORT_DATE`s of each feed and runs one audit query; a task with a deletes feed makes it twice, once per feed it reads.
 
+**A run reads one version of each source table.** Its first read pins the table's current Delta version, and the policy checks, the merge and the audit records all read that version. An export that lands in Bronze while Silver runs is neither merged nor recorded: the next run takes it whole. A view has no version to pin, so a watermark read refuses one (`unversioned_source`); name the table behind it.
+
 With a deletes feed, an export is two sets of rows that can reach Silver in different runs:
 
 - **Each table has its own records.** Taking an export's deletes says nothing about its updates, and the other way round.
@@ -231,6 +233,7 @@ Every verb logs each step it commits to the target as `step_promoted` audit reco
 
 - **A dropped and recreated target** has a new table id, so it starts with no records and takes every export again.
 - **A restored target** ignores the records written after the version it went back to, so those exports are promoted again. A restore by timestamp names no version, so every record before it is ignored; the exports read again change nothing.
+- **Deleting rows from a target doesn't clear its records.** The table id stays the same, so the next run still skips the exports those rows came from. To load a target again from the start, drop it.
 - **Never delete audit rows to reload an export**: they are the evidence of what ran. Without its records a run falls back to the watermark alone. It loses no data, but it applies the deletes of unchanged exports again, which moves `__LAST_MODIFIED_DT` and logs their steps a second time.
 
 ### The state on a date

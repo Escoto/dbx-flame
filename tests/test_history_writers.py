@@ -30,6 +30,7 @@ from dbx_flame.context.config import (
 )
 from dbx_flame.context.context import Context, RunIdentity
 from dbx_flame.entrypoints.pipeline import _gate_and_write
+from dbx_flame.output.delta import complete_delta, scd2
 from dbx_flame.output.delta.complete_delta import CompleteDeltaWriter
 from dbx_flame.output.delta.complete_delta import _at as snapshot_rows
 from dbx_flame.output.delta.scd2 import Scd2Writer
@@ -469,7 +470,8 @@ def test_complete_delta_stamps_every_version_a_delete_flags(spark, database):
     _hashed(
         spark.createDataFrame([("B", "2026-01-03 00:00:00", _file(3), _at(3, 12))], DELETIONS)
     ).write.format("delta").mode("append").saveAsTable(deletions)
-    writer.write(_snapshot_subjects(spark, []), replace(ctx, write_time=SECOND_RUN))
+    second_run = replace(ctx, write_time=SECOND_RUN, source_versions={})
+    writer.write(_snapshot_subjects(spark, []), second_run)
 
     assert _stamps(spark, database) == {
         ("A", "v1", "Y", "N", FIRST_RUN),
@@ -851,6 +853,10 @@ def _watermark_ctx(spark, database, **output):
     ctx = _complete_delta_ctx(
         spark, database, deletes_table="DELETIONS", output={"deletes": deletes, **output}
     )
+    return _audited(spark, database, ctx)
+
+
+def _audited(spark, database, ctx):
     logger = AuditLogger(
         spark=spark,
         env="dev_01",
@@ -872,9 +878,22 @@ def _land(spark, database, updates=(), deletes=()):
         rows.write.format("delta").mode("append").saveAsTable(f"`{database}`.`{table}`")
 
 
-def _run(ctx, write_time=FIRST_RUN):
-    ctx = replace(ctx, write_time=write_time)
-    _gate_and_write(TableSource().read(ctx), ctx, CompleteDeltaWriter())
+def _run(ctx, write_time=FIRST_RUN, writer=CompleteDeltaWriter):
+    ctx = replace(ctx, write_time=write_time, source_versions={})
+    _gate_and_write(TableSource().read(ctx), ctx, writer())
+
+
+def _run_while(monkeypatch, module, name, lands, ctx, writer=CompleteDeltaWriter):
+    """A run during which another task lands data in Bronze, right after `name` returns."""
+    original = getattr(module, name)
+
+    def then_lands(*args, **kwargs):
+        original(*args, **kwargs)
+        lands()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, then_lands)
+        _run(ctx, writer=writer)
 
 
 def test_a_watermark_rerun_leaves_an_unchanged_export_and_its_deletes_alone(spark, database):
@@ -968,4 +987,78 @@ def test_a_rerun_does_not_apply_the_deletes_a_full_export_superseded(spark, data
     assert _history(spark, database) == {
         ("A", "v1", _at(1), None, "Y", "N"),
         ("B", "v1", _at(1), None, "Y", "N"),
+    }
+
+
+def test_an_export_that_lands_while_a_run_merges_is_left_to_the_next_run(
+    spark, database, monkeypatch
+):
+    """Recorded as taken without having been merged, it would be skipped for good."""
+    ctx = _audited(spark, database, _ctx(spark, database))
+    _land(spark, database, updates=[("A", "v1", V1, 1)])
+    late = [("A", "v2", V2, 2), ("B", "v1", V2, 2)]
+
+    _run_while(
+        monkeypatch,
+        scd2,
+        "merge_history",
+        lambda: _land(spark, database, updates=late),
+        ctx,
+        writer=Scd2Writer,
+    )
+    _run(ctx, writer=Scd2Writer)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), _at(2), "N", "N"),
+        ("A", "v2", _at(2), None, "Y", "N"),
+        ("B", "v1", _at(2), None, "Y", "N"),
+    }
+
+
+def test_updates_that_land_while_their_deletes_apply_are_left_to_the_next_run(
+    spark, database, monkeypatch
+):
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, deletes=[("B", V2, 2)])
+    late = [("A", "v2", V2, 2)]
+
+    _run_while(
+        monkeypatch,
+        complete_delta,
+        "_apply_deletes",
+        lambda: _land(spark, database, updates=late),
+        ctx,
+    )
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), _at(2), "N", "N"),
+        ("A", "v2", _at(2), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
+    }
+
+
+def test_deletes_that_land_after_a_run_looked_for_them_are_left_to_the_next_run(
+    spark, database, monkeypatch
+):
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, updates=[("A", "v1", V1, 2)])
+    late = [("B", V2, 2)]
+
+    _run_while(
+        monkeypatch,
+        complete_delta,
+        "_apply_deletes",
+        lambda: _land(spark, database, deletes=late),
+        ctx,
+    )
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
     }

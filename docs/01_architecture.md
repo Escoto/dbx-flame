@@ -41,7 +41,8 @@ dbx_flame/
 │   │   └── kpi.py                   #   KPI event helpers
 │   ├── mechanics/
 │   │   ├── columns.py               #   which columns are the framework's (__ prefix)
-│   │   └── exports.py               #   which exports a target already took, from each source table
+│   │   ├── exports.py               #   which exports a target already took, from each source table
+│   │   └── versions.py              #   a table's Delta version, and a read pinned to one
 │   └── entrypoints/
 │       ├── run.py                   #   ingest entry point: params → Context → layers 2..5
 │       ├── pipeline.py              #   drives the configured origin into the configured verb
@@ -188,6 +189,7 @@ class Writer(Protocol):
 | Unknown origin / verb | Config validation error (enum) |
 | Source table missing (table origin) | `RuntimeError` before any write |
 | Source table's provenance doesn't fit the strategy (table origin) | `PlatformPolicyViolation` (`malformed_table`, `unstamped_table` or `stamped_table`) before any read |
+| A watermark read's source is a view (table origin) | `PlatformPolicyViolation` (`unversioned_source`) before any read |
 | Target absent + empty incoming schema | Error — there is nothing to define the table from |
 | Cast silent-NULL detected | `PlatformPolicyViolation` (`cast_silent_null`) with one example value per column |
 | `error`-criticality check failed | `PolicyViolation` after all checks evaluated |
