@@ -373,7 +373,7 @@ def test_an_export_is_recorded_against_the_target_table_id(spark, database):
 
 
 def test_a_snapshot_that_died_mid_step_is_not_recorded(spark, database, monkeypatch):
-    """Its next run then takes it again (gh #12)."""
+    """It is half-applied, so no record may claim the target took it (gh #12)."""
     ctx = _ctx(spark, database, Verb.COMPLETE_DELTA, deletes_table="DELETIONS", **KEYED, **DELETES)
     _deletions(spark, database, [("A", 2)])
     applied = complete_delta._apply_deletes

@@ -49,6 +49,7 @@ Every one follows the same shape:
 | `full_csv_long_backlog_test` | FULL with three exports in one batch: the target holds only the newest export |
 | `full_txt_weekly_test` | Weekly pipe-delimited `.txt` snapshots into FULL over three scheduled runs: an unscheduled export arriving between runs lands in Bronze but never reaches Silver |
 | `complete_delta_csv_test` | COMPLETE_DELTA: a multi-snapshot backlog replayed in order, plus a watermark re-run that must be a no-op |
+| `complete_delta_csv_deletes_test` | COMPLETE_DELTA with a deletes feed whose exports reach Silver in different runs: a rerun skips the exports that changed nothing and stamps no row again, deletes that land after their updates still apply, and updates that land after their deletes are promoted without bringing the deleted key back. Asserts every history row and the exact `export_processed` and `export_skipped` audit records |
 | `complete_delta_csv_typecasting_test` | A week of daily full exports with a real table config: type survival through promotion, a 7-column composite key, genuinely empty fields |
 | `complete_delta_csv_typecasting_full_test` | The same fixtures under `snapshot_scope: full`: only the newest export is replayed, with the *identical* current state |
 | `append_table_full_read_test` | `full_read` of a plain table with no framework columns, standing in for a foreign one: two reads land in Bronze as two snapshots with `TABLE:` provenance, and Silver (FULL) matches the source after it changed in place, the deleted row included |
@@ -73,6 +74,13 @@ Each test is registered in exactly one of two suites; run only the one a change 
 ```bash
 databricks bundle deploy -t dev -p <profile>
 databricks bundle run export_test_suite -t dev -p <profile>
+```
+
+Every test is also a job of its own, on one small cluster. When a change reaches only one
+behaviour, run its test alone instead of a suite:
+
+```bash
+databricks bundle run complete_delta_csv_deletes_test -t dev -p <profile>
 ```
 
 A new platform test goes in [data_processing_test_suite.yml](../workflows/data_processing_test_suite.yml)

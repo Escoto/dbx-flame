@@ -76,7 +76,49 @@ CREATE CATALOG IF NOT EXISTS monitoring_dev;
 CREATE SCHEMA  IF NOT EXISTS monitoring_dev.audit;
 ```
 
-Don't create `flame_logs`: the first run creates it with the right columns.
+Don't create `flame_logs`: the first run creates it with the right columns. It is clustered by
+`catalog`, `schema` and `table`, so a query about one table skips the files of every other.
+`OPTIMIZE` does the clustering: predictive optimization runs it for you where it is enabled;
+otherwise schedule `OPTIMIZE monitoring_dev.audit.flame_logs`.
+
+### Move an audit table created by v0.2.3 or earlier
+
+Those versions partitioned the table by `type` and `name`, and Delta can't cluster a partitioned
+table in place. The framework keeps writing to the old layout, and the only loss is speed. To
+move it, once per environment:
+
+1. Pause the jobs that write to the table.
+2. Keep the original under another name. Nothing in it changes:
+
+   ```sql
+   ALTER TABLE monitoring_dev.audit.flame_logs
+     RENAME TO monitoring_dev.audit.flame_logs_partitioned;
+   ```
+
+3. Run any one task. It creates `flame_logs` with the new layout.
+4. Copy the earlier rows in, then cluster them:
+
+   ```sql
+   INSERT INTO monitoring_dev.audit.flame_logs BY NAME
+   SELECT * FROM monitoring_dev.audit.flame_logs_partitioned;
+
+   OPTIMIZE monitoring_dev.audit.flame_logs;
+   ```
+
+5. Check that no row was lost. This must return 0:
+
+   ```sql
+   SELECT count(*) FROM (
+     SELECT * FROM monitoring_dev.audit.flame_logs_partitioned
+     EXCEPT
+     SELECT * FROM monitoring_dev.audit.flame_logs
+   );
+   ```
+
+6. Resume the jobs. Keep `flame_logs_partitioned` for as long as your retention rules ask.
+
+Grants don't follow to the new table when they were given on the table itself; the ones on the
+schema (step 4 of this guide) do.
 
 ## 3 · Create the data catalog, schema and volume
 

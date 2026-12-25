@@ -49,6 +49,10 @@ step, and the traps that a valid config doesn't rule out. The parameters themsel
   watermark, SCD2 or COMPLETE_DELTA holds only part of each export, and every row it lacks
   is retired. Start rejects the single-task combinations; across two tasks it is yours to
   configure (gh #36).
+- **A deletes feed needs both Bronze tasks finished first.** Make the Silver task depend on the
+  updates and the deletes task. Deletes that land after their export changed a row in Silver
+  are behind the watermark and are never read
+  ([03_write_verbs.md](03_write_verbs.md#exports-the-target-already-took), gh #12).
 - **Full + delta feeds** from the same source run as two tasks into the same Silver: the
   full task (`snapshot_scope: full`) first, then the delta task, usually anchored
   (`source.increment_anchor`) so it applies only what came after the newest full export.
