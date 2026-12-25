@@ -128,6 +128,8 @@ def _deletions(spark, database, rows):
             DELETIONS,
         )
     ).write.format("delta").saveAsTable(f"`{database}`.`DELETIONS`")
+    # The writer reads the deletes itself, and that read looks at the updates table too.
+    _exports(spark, []).write.format("delta").saveAsTable(f"`{database}`.`SOURCE`")
 
 
 def _steps(ctx) -> list[tuple[str, str, str, int]]:
@@ -301,14 +303,17 @@ def test_a_run_that_dies_mid_snapshot_records_only_the_snapshots_it_finished(
 # --- every export a step took, changed or not (gh #84) ------------------------
 
 
-def _processed(ctx) -> list[tuple[str, int, list[str]]]:
-    """The export_processed records as (export, version, sources), in the order logged."""
-    records = [
+def _processed_metadata(ctx) -> list[dict]:
+    return [
         json.loads(call.kwargs["metadata"])
         for call in ctx.logger.info.call_args_list
         if call.kwargs["name"] == "export_processed"
     ]
-    return [(r["export_date"], r["version"], r["sources"]) for r in records]
+
+
+def _processed(ctx) -> list[tuple[str, int, list[str]]]:
+    """The export_processed records as (export, version, sources), in the order logged."""
+    return [(r["export_date"], r["version"], r["sources"]) for r in _processed_metadata(ctx)]
 
 
 def _stamp(day: int) -> str:
@@ -337,7 +342,8 @@ def test_an_export_that_changed_nothing_is_recorded_without_a_step(spark, databa
     assert _processed(ctx) == [(_stamp(1), 0, [_file(1)]), (_stamp(1), after, [_file(1)])]
 
 
-def test_a_snapshot_is_recorded_once_for_its_updates_and_deletes(spark, database):
+def test_a_snapshot_is_recorded_for_each_table_it_was_read_from(spark, database):
+    """The two tables can bring one export in different runs, so neither speaks for the other."""
     ctx = _ctx(spark, database, Verb.COMPLETE_DELTA, deletes_table="DELETIONS", **KEYED, **DELETES)
     _deletions(spark, database, [("B", 2)])
 
@@ -348,8 +354,11 @@ def test_a_snapshot_is_recorded_once_for_its_updates_and_deletes(spark, database
     after = _version(spark, database)
     assert _processed(ctx) == [
         (_stamp(1), 0, [_file(1)]),
-        (_stamp(2), after, [_file(2, "deletions"), _file(2)]),
+        (_stamp(2), after, [_file(2)]),
+        (_stamp(2), after, [_file(2, "deletions")]),
     ]
+    tables = [record["source_table"] for record in _processed_metadata(ctx)]
+    assert tables == [ctx.source_table, ctx.source_table, ctx.deletes_table]
 
 
 def test_an_export_is_recorded_against_the_target_table_id(spark, database):
@@ -359,11 +368,7 @@ def test_an_export_is_recorded_against_the_target_table_id(spark, database):
     AppendWriter().write(_exports(spark, [("A", "v1", 1)]), ctx)
 
     detail = spark.sql(f"DESCRIBE DETAIL `{database}`.`TARGET`").collect()[0]
-    (logged,) = [
-        json.loads(call.kwargs["metadata"])
-        for call in ctx.logger.info.call_args_list
-        if call.kwargs["name"] == "export_processed"
-    ]
+    (logged,) = _processed_metadata(ctx)
     assert logged["table_id"] == detail["id"]
 
 

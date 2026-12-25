@@ -340,6 +340,10 @@ def _complete_delta_ctx(spark, database, output=None, **source_overrides):
         table="SOURCE",
         **source_overrides,
     )
+    if source.deletes_table:
+        # The writer reads the deletes itself, and that read looks at the updates table too.
+        empty = _snapshot_subjects(spark, [])
+        empty.write.format("delta").saveAsTable(f"`{database}`.`SOURCE`")
     return _ctx(spark, database, verb=Verb.COMPLETE_DELTA, source=source, **(output or {}))
 
 
@@ -834,49 +838,134 @@ def test_scd2_clusters_its_target_and_still_merges_into_it(spark, database):
     }
 
 
+# --- runs that read both feeds by watermark (gh #84) -------------------------
+
+V1, V2 = "2026-01-01 00:00:00", "2026-01-02 00:00:00"
+
+
+def _watermark_ctx(spark, database, **output):
+    """Reads its two feeds from tables, and its own earlier records from a real audit trail."""
+    deletes = DeletesConfig(
+        keys=["ID"], event_time=EventTimeConfig(column="DELETEDTIME", format=EVENT_FORMAT)
+    )
+    ctx = _complete_delta_ctx(
+        spark, database, deletes_table="DELETIONS", output={"deletes": deletes, **output}
+    )
+    logger = AuditLogger(
+        spark=spark,
+        env="dev_01",
+        target_table=ctx.target_table,
+        run=RUN,
+        _audit_table_override=f"`{database}`.`FLAME_LOGS`",
+    )
+    return replace(ctx, logger=logger)
+
+
+def _land(spark, database, updates=(), deletes=()):
+    """Append (id, payload, event time, day) updates and (id, event time, day) deletes."""
+    deletions = [(key, when, _file(day), _at(day, 12)) for key, when, day in deletes]
+    feeds = {
+        "SOURCE": _snapshot_subjects(spark, list(updates)),
+        "DELETIONS": _hashed(spark.createDataFrame(deletions, DELETIONS)),
+    }
+    for table, rows in feeds.items():
+        rows.write.format("delta").mode("append").saveAsTable(f"`{database}`.`{table}`")
+
+
+def _run(ctx, write_time=FIRST_RUN):
+    ctx = replace(ctx, write_time=write_time)
+    _gate_and_write(TableSource().read(ctx), ctx, CompleteDeltaWriter())
+
+
 def test_a_watermark_rerun_leaves_an_unchanged_export_and_its_deletes_alone(spark, database):
     """gh #84: snapshot 2 changes no record and leaves no row, so the watermark stays at 1.
 
     Without its export_processed record the rerun would apply B's delete again, moving
     __LAST_MODIFIED_DT and logging a second step for a snapshot already applied.
     """
-    ctx = _complete_delta_ctx(
+    ctx = _watermark_ctx(spark, database)
+    _land(
         spark,
         database,
-        deletes_table="DELETIONS",
-        output={
-            "deletes": DeletesConfig(
-                keys=["ID"],
-                event_time=EventTimeConfig(column="DELETEDTIME", format=EVENT_FORMAT),
-            )
-        },
+        updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1), ("A", "v1", V1, 2)],
+        deletes=[("B", V2, 2)],
     )
-    ctx = replace(
-        ctx,
-        logger=AuditLogger(
-            spark=spark,
-            env="dev_01",
-            target_table=ctx.target_table,
-            run=RUN,
-            _audit_table_override=f"`{database}`.`FLAME_LOGS`",
-        ),
-    )
-    _hashed(
-        spark.createDataFrame([("B", "2026-01-02 00:00:00", _file(2), _at(2, 12))], DELETIONS)
-    ).write.format("delta").saveAsTable(f"`{database}`.`DELETIONS`")
-    unchanged = ("A", "v1", "2026-01-01 00:00:00")
-    _snapshot_subjects(
-        spark, [(*unchanged, 1), ("B", "v1", "2026-01-01 00:00:00", 1), (*unchanged, 2)]
-    ).write.format("delta").saveAsTable(f"`{database}`.`SOURCE`")
 
-    def run(write_time):
-        run_ctx = replace(ctx, write_time=write_time)
-        _gate_and_write(TableSource().read(run_ctx), run_ctx, CompleteDeltaWriter())
-
-    run(FIRST_RUN)
+    _run(ctx)
     stamps = _stamps(spark, database)
     steps = ctx.logger.recorded("step_promoted").count()
-    run(SECOND_RUN)
+    _run(ctx, SECOND_RUN)
 
     assert _stamps(spark, database) == stamps
     assert ctx.logger.recorded("step_promoted").count() == steps
+
+
+def test_updates_that_land_after_their_deletes_are_still_promoted(spark, database):
+    """Taking export 2 from the deletes table says nothing about the updates table."""
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, deletes=[("B", V2, 2)])
+    _run(ctx)
+
+    _land(spark, database, updates=[("A", "v2", V2, 2)])
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), _at(2), "N", "N"),
+        ("A", "v2", _at(2), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
+    }
+
+
+def test_deletes_that_land_after_an_unchanged_export_are_still_applied(spark, database):
+    """Taking export 2 from the updates table says nothing about the deletes table."""
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, updates=[("A", "v1", V1, 2)])
+    _run(ctx)
+
+    _land(spark, database, deletes=[("B", V2, 2)])
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
+    }
+
+
+def test_late_updates_do_not_revive_a_key_their_export_deleted(spark, database):
+    """Deletes apply after the updates of their export, so they are replayed behind late ones."""
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, deletes=[("B", V2, 2)])
+    _run(ctx)
+
+    _land(spark, database, updates=[("B", "v2", V2, 2)])
+    _run(ctx)
+
+    current = {row[:2] for row in _history(spark, database) if row[4] == "Y"}
+    assert current == {("A", "v1")}
+
+
+def test_a_rerun_does_not_apply_the_deletes_a_full_export_superseded(spark, database):
+    """Full export 3 still holds B, so the delete of export 2 is out of date on every run."""
+    ctx = _watermark_ctx(spark, database, snapshot_scope=SnapshotScope.FULL)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(
+        spark,
+        database,
+        updates=[("A", "v1", V1, 3), ("B", "v1", V1, 3)],
+        deletes=[("B", V2, 2)],
+    )
+
+    _run(ctx)
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), None, "Y", "N"),
+        ("B", "v1", _at(1), None, "Y", "N"),
+    }

@@ -2,7 +2,8 @@
 watermark read makes against it (gh #84).
 
 An export that changes nothing leaves no row behind, so the target's own watermark can't
-pass it. Its export_processed record can.
+pass it. Its export_processed record can. The record names the table the export was read
+from, because an updates and a deletes table can bring the same export in different runs.
 """
 
 from __future__ import annotations
@@ -25,25 +26,27 @@ EXPORT_PROCESSED = "export_processed"
 EXPORT_SKIPPED = "export_skipped"
 
 
-def exports_in(*frames: DataFrame | None) -> dict[datetime, list[str]]:
-    """Each export the frames carry, with the sources it came from."""
-    found: dict[datetime, set[str]] = {}
-    for df in frames:
-        if df is None:
-            continue
-        assert EXPORT_DATE in df.columns and SOURCE in df.columns  # stamped where data enters
-        for export, source in df.select(EXPORT_DATE, SOURCE).distinct().collect():
-            found.setdefault(export, set()).add(source)
+def exports_in(df: DataFrame) -> dict[datetime, list[str]]:
+    """Each export the frame carries, with the sources it came from."""
+    assert EXPORT_DATE in df.columns and SOURCE in df.columns  # stamped where data enters
+    found: dict[datetime, list[str]] = {}
+    for export, source in df.select(EXPORT_DATE, SOURCE).distinct().collect():
+        found.setdefault(export, []).append(source)
     return {export: sorted(sources) for export, sources in found.items()}
 
 
 def log_processed(
-    ctx: Context, writer: str, version: int, exports: dict[datetime, list[str]]
+    ctx: Context,
+    writer: str,
+    version: int,
+    source_table: str | None,
+    exports: dict[datetime, list[str]],
 ) -> None:
-    """Log one export_processed record per export a step took, changed rows or not.
+    """Log one export_processed record per export a step took from a table, changed rows or not.
 
     The record names the target by its Delta table id, so a dropped and recreated target
     starts with none, and carries the version after the step, so a restore can undo it.
+    A file origin has no source_table; no watermark read looks for its records.
     """
     if not exports:
         return
@@ -60,37 +63,42 @@ def log_processed(
                     "export_date": export.isoformat(),
                     "version": version,
                     "table_id": table_id,
+                    "source_table": source_table,
                     "sources": sources,
                 }
             ),
         )
 
 
-def newest_promoted(ctx: Context, candidates: list[datetime]) -> datetime | None:
-    """The newest candidate export the target already took, by its export_processed records.
+def newest_promoted(ctx: Context, pending: dict[str, list[datetime]]) -> dict[str, datetime]:
+    """The newest pending export the target already took from each source table, by its
+    export_processed records. A table it took none from is absent.
 
-    One audit query, filtered to the target and the candidates. A record that a restore
-    has since undone doesn't count, so a rolled-back export is promoted again.
+    One audit query for every table, filtered to the target and the pending exports. A
+    record that a restore has since undone doesn't count, so a rolled-back export is
+    promoted again.
     """
-    if not candidates or not ctx.spark.catalog.tableExists(ctx.target_table):
-        return None
+    by_stamp = {export.isoformat(): export for exports in pending.values() for export in exports}
+    if not by_stamp or not ctx.spark.catalog.tableExists(ctx.target_table):
+        return {}
 
-    by_stamp = {export.isoformat(): export for export in candidates}
     records = (
         ctx.logger.recorded(EXPORT_PROCESSED)
         .filter(
-            (_field("table_id") == _table_id(ctx)) & _field("export_date").isin(list(by_stamp))
+            (_field("table_id") == _table_id(ctx))
+            & _field("source_table").isin(list(pending))
+            & _field("export_date").isin(list(by_stamp))
         )
-        .select(_field("export_date"), _field("version").cast("long"))
+        .select(_field("source_table"), _field("export_date"), _field("version").cast("long"))
         .collect()
     )
     restores = _restores(ctx)
-    taken = [
-        by_stamp[export]
-        for export, version in records
-        if not any(restored_to < version < at for restored_to, at in restores)
-    ]
-    return max(taken, default=None)
+    newest: dict[str, datetime] = {}
+    for table, stamp, version in records:
+        if any(restored_to < version < at for restored_to, at in restores):
+            continue
+        newest[table] = max(by_stamp[stamp], newest.get(table, by_stamp[stamp]))
+    return newest
 
 
 def _field(key: str) -> Column:

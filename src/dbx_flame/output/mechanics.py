@@ -364,9 +364,10 @@ def record_step(
     """Log the exports the step took, and one step_promoted record per source it applied.
 
     A step is every commit since `before`, and the records carry the version after
-    them. Every export gets an export_processed record, so a watermark read skips it
-    next time even when it changed nothing. A step that changed no rows is not a step,
-    though: a skipped write or a rerun with nothing new leaves no step_promoted record.
+    them. Every export gets an export_processed record for each table it was read from, so
+    a watermark read skips it next time even when it changed nothing. A step that changed
+    no rows is not a step, though: a skipped write or a rerun with nothing new leaves no
+    step_promoted record.
     The flush is immediate, so a driver that dies later cannot lose a step that
     committed. Deletes are always merged.
     """
@@ -374,7 +375,9 @@ def record_step(
     if after is None:
         return
 
-    log_processed(ctx, writer, after, exports_in(rows, deletes))
+    log_processed(ctx, writer, after, ctx.source_table, exports_in(rows))
+    if deletes is not None:
+        log_processed(ctx, writer, after, ctx.deletes_table, exports_in(deletes))
     if _rows_changed(ctx, before, after):
         _log_sources(ctx, rows, mode, Feed.UPDATES, writer, after)
         if deletes is not None:

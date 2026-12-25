@@ -613,10 +613,11 @@ def _audited(ctx, database):
     return replace(ctx, logger=logger)
 
 
-def _took(ctx, *exports):
+def _took(ctx, *exports, table=None):
     """Record that the target took these exports at its current version, as a step does."""
     version = table_version(ctx.spark, ctx.target_table)
-    log_processed(ctx, "test", version, {export: [_FILE] for export in exports})
+    exports = {export: [_FILE] for export in exports}
+    log_processed(ctx, "test", version, table or ctx.source_table, exports)
     ctx.logger.flush()
 
 
@@ -656,9 +657,24 @@ def test_the_deletes_feed_skips_the_exports_the_target_took(spark, database):
     ctx = _audited(
         _context(spark, database, IncrementStrategy.WATERMARK, deletes="DELETES"), database
     )
-    _took(ctx, JAN[1])
+    _took(ctx, JAN[1], table=ctx.deletes_table)
 
     assert _ids(TableSource().read_deletes(ctx)) == ["3"]
+
+
+def test_both_feeds_are_read_from_the_oldest_export_new_in_either(spark, database):
+    """Export 3 is new in the updates only, but its deletes have to apply after them."""
+    _write(spark, database, "SUBJECTS", [("1", JAN[0])])
+    _write(spark, database, "UPDATES", [("2", JAN[1]), ("3", JAN[2])])
+    _write(spark, database, "DELETES", [("4", JAN[1]), ("5", JAN[2])])
+    ctx = _audited(
+        _context(spark, database, IncrementStrategy.WATERMARK, deletes="DELETES"), database
+    )
+    _took(ctx, JAN[1], JAN[2], table=ctx.deletes_table)
+    _took(ctx, JAN[1])
+
+    assert _ids(TableSource().read(ctx)) == ["3"]
+    assert _ids(TableSource().read_deletes(ctx)) == ["5"]
 
 
 def test_each_export_skipped_is_logged(spark, database):
