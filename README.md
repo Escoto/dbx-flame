@@ -90,6 +90,7 @@ The source, increment strategy (`source.increment_strategy`) and verb for each s
 | | | `checkpoint` | UPSERT | Latest version per key (SCD1) |
 | | | `checkpoint` · `watermark` | SCD2 | History of changes |
 | | | `watermark` | COMPLETE_DELTA, `snapshot_scope: delta` | Replays each export in order. A deletes feed retires keys |
+| | | `watermark` + `increment_anchor` | COMPLETE_DELTA, `snapshot_scope: delta` | The same, but reads only the rows whose change date moved |
 
 Comprehensive list of combinations:
 * [Cheat sheet](docs/examples/README.md)

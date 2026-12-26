@@ -25,6 +25,11 @@ The job `landing_to_silver_mdm` in [example_mdm.yml](example_mdm.yml) has four t
 
 Tasks 1 and 2 run at the same time. Task 3 starts after task 1. Task 4 starts after tasks 2 and 3.
 
+Task 3 gives each person a new version, also a person that did not change. The reason is the JSON
+envelope: its export date becomes a column, so each full export changes every row
+([03_write_verbs.md](../../../03_write_verbs.md#change-detection-__record_hash), gh #82). Without
+an envelope, a person that did not change keeps the current version.
+
 The job uses three dates:
 
 | Date | Comes from | Used by |
@@ -33,7 +38,7 @@ The job uses three dates:
 | `__ANCHOR_DT` | A copy of `last_modified_dt`, made in Bronze | Task 4: to find the new delta rows |
 | `LAST_MODIFIED_DT` | The person record | Task 4: to start and close versions |
 
-The job uses dbx-flame `0.1.0` from PyPI. Do not change the version without a review.
+The job uses dbx-flame `0.3.0` from PyPI. Do not change the version without a review.
 
 ## Try it
 

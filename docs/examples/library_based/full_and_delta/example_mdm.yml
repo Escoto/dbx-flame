@@ -14,7 +14,7 @@
 # known, validated version. Change it only through your change-control process.
 flame_library: &flame_library
   - pypi:
-      package: dbx-flame==0.1.0
+      package: dbx-flame==0.3.0
 
 shared_params: &shared_params
   catalog: mdm  # resolves to mdm_<env>

@@ -56,6 +56,10 @@ class Context:
     # same value, which current_timestamp() would not guarantee.
     read_time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
+    # The Delta version of each table a watermark read takes, set by the run's first read of
+    # it. The updates and the deletes are read apart, and both must see the same versions.
+    source_versions: dict[str, int] = field(default_factory=dict)
+
     # The __LAST_MODIFIED_DT of every row this run writes or updates, across all its
     # micro-batches and statements, so one run's changes share a single, queryable value.
     write_time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

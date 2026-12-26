@@ -11,7 +11,7 @@ from pyspark.sql import SparkSession
 from dbx_flame.context.context import RunIdentity
 from dbx_flame.context.loader import build_context, load_config
 from dbx_flame.entrypoints.pipeline import run_pipeline
-from dbx_flame.output.mechanics import table_version
+from dbx_flame.mechanics.versions import table_version
 
 if TYPE_CHECKING:
     from dbx_flame.context.context import Context

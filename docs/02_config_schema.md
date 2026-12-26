@@ -115,6 +115,12 @@ Notes:
   table `checkpoint`, `watermark`, `full_read` and `delta_read`. `source.increment_strategy` picks another
   only where both the verb and the origin allow it; any other choice is rejected at Start.
   The Start layer resolves the result onto the `Context`.
+- `watermark` reads the exports past the target's highest `__EXPORT_DATE`, and skips the ones
+  the audit log shows the target already took from that table: an export that changed nothing
+  leaves no row for the watermark to follow. The run reads one pinned version of each source
+  table, so `source.table` and `source.deletes_table` must name tables, not views, and carry
+  no row filter or column mask
+  ([03_write_verbs.md](03_write_verbs.md#exports-the-target-already-took)).
 - `full_read` and `delta_read` are for a table we didn't create (a federated one, say),
   which has no stream to resume and no `__EXPORT_DATE` to follow. Each read is stamped once:
   `__EXPORT_DATE` is the run's read time, and `__SOURCE`

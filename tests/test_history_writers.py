@@ -30,11 +30,14 @@ from dbx_flame.context.config import (
 )
 from dbx_flame.context.context import Context, RunIdentity
 from dbx_flame.entrypoints.pipeline import _gate_and_write
+from dbx_flame.output.delta import complete_delta, scd2
 from dbx_flame.output.delta.complete_delta import CompleteDeltaWriter
 from dbx_flame.output.delta.complete_delta import _at as snapshot_rows
 from dbx_flame.output.delta.scd2 import Scd2Writer
+from dbx_flame.observability.audit_logger import AuditLogger
 from dbx_flame.output.delta.upsert import UpsertWriter
 from dbx_flame.pipelines.enrichment import _record_hash
+from dbx_flame.pipelines.table_source import TableSource
 from dbx_flame.policies.base import PolicyViolation
 from dbx_flame.policies.platform import PlatformPolicyViolation
 
@@ -125,7 +128,12 @@ def _at(day: int, hour: int = 0) -> datetime:
 
 def _subjects(spark, rows, source="FILE:/Volumes/in/subjects/subjects.csv"):
     """Subjects as a writer receives them: provenance is stamped where data enters."""
-    return _hashed(spark.createDataFrame(rows, SUBJECTS).withColumn("__SOURCE", F.lit(source)))
+    stamped = (
+        spark.createDataFrame(rows, SUBJECTS)
+        .withColumn("__SOURCE", F.lit(source))
+        .withColumn("__EXPORT_DATE", F.lit(_at(1, 12)))
+    )
+    return _hashed(stamped)
 
 
 def _hashed(df):
@@ -333,6 +341,10 @@ def _complete_delta_ctx(spark, database, output=None, **source_overrides):
         table="SOURCE",
         **source_overrides,
     )
+    if source.deletes_table:
+        # The writer reads the deletes itself, and that read looks at the updates table too.
+        empty = _snapshot_subjects(spark, [])
+        empty.write.format("delta").saveAsTable(f"`{database}`.`SOURCE`")
     return _ctx(spark, database, verb=Verb.COMPLETE_DELTA, source=source, **(output or {}))
 
 
@@ -458,7 +470,8 @@ def test_complete_delta_stamps_every_version_a_delete_flags(spark, database):
     _hashed(
         spark.createDataFrame([("B", "2026-01-03 00:00:00", _file(3), _at(3, 12))], DELETIONS)
     ).write.format("delta").mode("append").saveAsTable(deletions)
-    writer.write(_snapshot_subjects(spark, []), replace(ctx, write_time=SECOND_RUN))
+    second_run = replace(ctx, write_time=SECOND_RUN, source_versions={})
+    writer.write(_snapshot_subjects(spark, []), second_run)
 
     assert _stamps(spark, database) == {
         ("A", "v1", "Y", "N", FIRST_RUN),
@@ -824,4 +837,228 @@ def test_scd2_clusters_its_target_and_still_merges_into_it(spark, database):
     assert _history(spark, database) == {
         ("A", "v1", _at(1), _at(2), "N", "N"),
         ("A", "v2", _at(2), None, "Y", "N"),
+    }
+
+
+# --- runs that read both feeds by watermark (gh #84) -------------------------
+
+V1, V2 = "2026-01-01 00:00:00", "2026-01-02 00:00:00"
+
+
+def _watermark_ctx(spark, database, **output):
+    """Reads its two feeds from tables, and its own earlier records from a real audit trail."""
+    deletes = DeletesConfig(
+        keys=["ID"], event_time=EventTimeConfig(column="DELETEDTIME", format=EVENT_FORMAT)
+    )
+    ctx = _complete_delta_ctx(
+        spark, database, deletes_table="DELETIONS", output={"deletes": deletes, **output}
+    )
+    return _audited(spark, database, ctx)
+
+
+def _audited(spark, database, ctx):
+    logger = AuditLogger(
+        spark=spark,
+        env="dev_01",
+        target_table=ctx.target_table,
+        run=RUN,
+        _audit_table_override=f"`{database}`.`FLAME_LOGS`",
+    )
+    return replace(ctx, logger=logger)
+
+
+def _land(spark, database, updates=(), deletes=()):
+    """Append (id, payload, event time, day) updates and (id, event time, day) deletes."""
+    deletions = [(key, when, _file(day), _at(day, 12)) for key, when, day in deletes]
+    feeds = {
+        "SOURCE": _snapshot_subjects(spark, list(updates)),
+        "DELETIONS": _hashed(spark.createDataFrame(deletions, DELETIONS)),
+    }
+    for table, rows in feeds.items():
+        rows.write.format("delta").mode("append").saveAsTable(f"`{database}`.`{table}`")
+
+
+def _run(ctx, write_time=FIRST_RUN, writer=CompleteDeltaWriter):
+    ctx = replace(ctx, write_time=write_time, source_versions={})
+    _gate_and_write(TableSource().read(ctx), ctx, writer())
+
+
+def _run_while(monkeypatch, module, name, lands, ctx, writer=CompleteDeltaWriter):
+    """A run during which another task lands data in Bronze, right after `name` returns."""
+    original = getattr(module, name)
+
+    def then_lands(*args, **kwargs):
+        original(*args, **kwargs)
+        lands()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, then_lands)
+        _run(ctx, writer=writer)
+
+
+def test_a_watermark_rerun_leaves_an_unchanged_export_and_its_deletes_alone(spark, database):
+    """gh #84: snapshot 2 changes no record and leaves no row, so the watermark stays at 1.
+
+    Without its export_processed record the rerun would apply B's delete again, moving
+    __LAST_MODIFIED_DT and logging a second step for a snapshot already applied.
+    """
+    ctx = _watermark_ctx(spark, database)
+    _land(
+        spark,
+        database,
+        updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1), ("A", "v1", V1, 2)],
+        deletes=[("B", V2, 2)],
+    )
+
+    _run(ctx)
+    stamps = _stamps(spark, database)
+    steps = ctx.logger.recorded("step_promoted").count()
+    _run(ctx, SECOND_RUN)
+
+    assert _stamps(spark, database) == stamps
+    assert ctx.logger.recorded("step_promoted").count() == steps
+
+
+def test_updates_that_land_after_their_deletes_are_still_promoted(spark, database):
+    """Taking export 2 from the deletes table says nothing about the updates table."""
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, deletes=[("B", V2, 2)])
+    _run(ctx)
+
+    _land(spark, database, updates=[("A", "v2", V2, 2)])
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), _at(2), "N", "N"),
+        ("A", "v2", _at(2), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
+    }
+
+
+def test_deletes_that_land_after_an_unchanged_export_are_still_applied(spark, database):
+    """Taking export 2 from the updates table says nothing about the deletes table."""
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, updates=[("A", "v1", V1, 2)])
+    _run(ctx)
+
+    _land(spark, database, deletes=[("B", V2, 2)])
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
+    }
+
+
+def test_late_updates_do_not_revive_a_key_their_export_deleted(spark, database):
+    """Deletes apply after the updates of their export, so they are replayed behind late ones."""
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, deletes=[("B", V2, 2)])
+    _run(ctx)
+
+    _land(spark, database, updates=[("B", "v2", V2, 2)])
+    _run(ctx)
+
+    current = {row[:2] for row in _history(spark, database) if row[4] == "Y"}
+    assert current == {("A", "v1")}
+
+
+def test_a_rerun_does_not_apply_the_deletes_a_full_export_superseded(spark, database):
+    """Full export 3 still holds B, so the delete of export 2 is out of date on every run."""
+    ctx = _watermark_ctx(spark, database, snapshot_scope=SnapshotScope.FULL)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(
+        spark,
+        database,
+        updates=[("A", "v1", V1, 3), ("B", "v1", V1, 3)],
+        deletes=[("B", V2, 2)],
+    )
+
+    _run(ctx)
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), None, "Y", "N"),
+        ("B", "v1", _at(1), None, "Y", "N"),
+    }
+
+
+def test_an_export_that_lands_while_a_run_merges_is_left_to_the_next_run(
+    spark, database, monkeypatch
+):
+    """Recorded as taken without having been merged, it would be skipped for good."""
+    ctx = _audited(spark, database, _ctx(spark, database))
+    _land(spark, database, updates=[("A", "v1", V1, 1)])
+    late = [("A", "v2", V2, 2), ("B", "v1", V2, 2)]
+
+    _run_while(
+        monkeypatch,
+        scd2,
+        "merge_history",
+        lambda: _land(spark, database, updates=late),
+        ctx,
+        writer=Scd2Writer,
+    )
+    _run(ctx, writer=Scd2Writer)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), _at(2), "N", "N"),
+        ("A", "v2", _at(2), None, "Y", "N"),
+        ("B", "v1", _at(2), None, "Y", "N"),
+    }
+
+
+def test_updates_that_land_while_their_deletes_apply_are_left_to_the_next_run(
+    spark, database, monkeypatch
+):
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, deletes=[("B", V2, 2)])
+    late = [("A", "v2", V2, 2)]
+
+    _run_while(
+        monkeypatch,
+        complete_delta,
+        "_apply_deletes",
+        lambda: _land(spark, database, updates=late),
+        ctx,
+    )
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), _at(2), "N", "N"),
+        ("A", "v2", _at(2), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
+    }
+
+
+def test_deletes_that_land_after_a_run_looked_for_them_are_left_to_the_next_run(
+    spark, database, monkeypatch
+):
+    ctx = _watermark_ctx(spark, database)
+    _land(spark, database, updates=[("A", "v1", V1, 1), ("B", "v1", V1, 1)])
+    _run(ctx)
+    _land(spark, database, updates=[("A", "v1", V1, 2)])
+    late = [("B", V2, 2)]
+
+    _run_while(
+        monkeypatch,
+        complete_delta,
+        "_apply_deletes",
+        lambda: _land(spark, database, deletes=late),
+        ctx,
+    )
+    _run(ctx)
+
+    assert _history(spark, database) == {
+        ("A", "v1", _at(1), None, "Y", "N"),
+        ("B", "v1", _at(1), _at(2), "N", "Y"),
     }

@@ -117,15 +117,37 @@ Note: SCD2 collapses to *latest per key within the processed increment* (step 2)
 
 - **Requires**: table origin (`source.table` = updates table), `output.keys`, `output.event_time.column`.
 - **Optional**: deletes feed (§7), `output.dedup.*` (applied per snapshot), `output.snapshot_scope` (§6).
-- **Increments**: watermark — only source rows with `__EXPORT_DATE > max(target.__EXPORT_DATE)` (a typed timestamp comparison, not a string one; the watermark defaults to 1900-01-01 when the target is empty or absent). `source.increment_anchor: true` swaps `__EXPORT_DATE` for `__ANCHOR_DT`, the per-record date Bronze stamped; not with `snapshot_scope: full` (§6). Or `full_read`: each run is one complete snapshot, and the deletes table, if any, shares its stamp. Or `delta_read`, under `snapshot_scope: delta` only: each run is one partial snapshot. Under `snapshot_scope: full` the source must hold whole exports ([08_usage.md](08_usage.md) §2).
-- **Ordering contract**: exports must reach Silver in order. One that lands after a newer export was promoted is behind the watermark and is never read; reloading it is a manual step. The file-name timestamp is a snapshot's only identity, so an export split across files must stamp every part identically and deliver them all to the same run: parts with different stamps are separate exports (under `snapshot_scope: full` the last one supersedes the rest), and a part that arrives after its siblings were promoted sits on the watermark and is skipped.
+- **Increments**: watermark — only source rows with `__EXPORT_DATE > max(target.__EXPORT_DATE)` (a typed timestamp comparison, not a string one; the watermark defaults to 1900-01-01 when the target is empty or absent), less the exports it already took ([below](#exports-the-target-already-took)). `source.increment_anchor: true` swaps `__EXPORT_DATE` for `__ANCHOR_DT`, the per-record date Bronze stamped; not with `snapshot_scope: full` (§6). Or `full_read`: each run is one complete snapshot, and the deletes table, if any, shares its stamp. Or `delta_read`, under `snapshot_scope: delta` only: each run is one partial snapshot. Under `snapshot_scope: full` the source must hold whole exports ([08_usage.md](08_usage.md) §2).
+- **Ordering contract**: exports must reach Silver in order. One that lands after a newer export of its table was taken is never read, even when the newer one changed nothing; reloading it is a manual step. The file-name timestamp is a snapshot's only identity, so an export split across files must stamp every part identically and deliver them all to the same run: parts with different stamps are separate exports (under `snapshot_scope: full` the last one supersedes the rest), and a part that arrives after its siblings were promoted sits on the watermark and is skipped.
 
 **Algorithm**:
 
-1. Read updates (and deletes, if configured) newer than the watermark.
+1. Read updates (and deletes, if configured) newer than the watermark, and skip the exports the target already took.
 2. Split the increment into **snapshots** by `__EXPORT_DATE`, which Bronze parsed from each file name. Each snapshot is cut with a filter on the column itself, so its merge skips the other exports' files.
 3. Order snapshots chronologically (under `snapshot_scope: full`, keep only the newest export onward, §6); **for each snapshot, in order**: run the SCD2 merge (§4 steps 1–5) for its updates, then apply its deletes (§7).
 4. No snapshots + missing target → create the empty target (schema from source).
+
+### Exports the target already took
+
+An export that changes nothing writes no row, so the watermark doesn't pass it. Each step therefore also leaves one `export_processed` audit record for every export it took from each source table, changed rows or not (§8). A watermark read looks up its pending exports in those records, skips the ones already taken, and logs each as `export_skipped`. The check reads the pending `__EXPORT_DATE`s of each feed and runs one audit query; a task with a deletes feed makes it twice, once per feed it reads.
+
+**A run reads one version of each source table.** Its first read pins the table's current Delta version, and the policy checks, the merge and the audit records all read that version. An export that lands in Bronze while Silver runs is neither merged nor recorded: the next run takes it whole. A view has no version to pin, so a watermark read refuses one (`unversioned_source`); name the table behind it. A table with a row filter or a column mask can't be read at a version either: [Databricks has no time travel on it](https://docs.databricks.com/aws/en/data-governance/unity-catalog/filters-and-masks/), so keep both off the tables a watermark read uses.
+
+With a deletes feed, an export is two sets of rows that can reach Silver in different runs:
+
+- **Each table has its own records.** Taking an export's deletes says nothing about its updates, and the other way round.
+- **Both feeds are read from the same export onward**: the oldest one that is new in either table. The updates read again change nothing, because their hash is the same, and the deletes still apply after the updates of their export.
+
+| What lands late | Result |
+|---|---|
+| Updates, after the deletes of their export | Promoted, with those deletes applied again behind them, so a deleted key doesn't come back |
+| Deletes, after the updates of their export, while no row changed and no newer deletes were taken since | Applied |
+| Deletes, after the deletes of a newer export were taken | **Never read**: skipped, and logged as `export_skipped` (gh #12) |
+| Deletes, after that export or a newer one changed a row | **Never read**: the watermark has passed them (gh #12) |
+
+Because of the last two cases, run Silver only after both Bronze tasks have finished, and land the exports of each table in order.
+
+Under `snapshot_scope: full`, a delete older than the newest full export is superseded and never applied. While that export changes no row, each run reads it again to keep it that way; no row of the target changes.
 
 ### Worked example — why replay matters
 
@@ -154,7 +176,7 @@ Every evolution is represented: A's full version chain with correct validity win
 - **`full`**: the source sends the complete dataset — typically a monthly or on-demand export that supersedes whatever Silver holds, while history stays. Each full export supersedes every one before it, so of the pending exports only the **newest** is replayed; the older ones stay in Bronze, which is where export-by-export history lives. Deletes stamped after that export still apply. Before merging, every current row the snapshot **omits or changed** is expired (`__CURRENT_FLAG`='N', `__END_DATE` = the export's timestamp from its file name, `__LAST_MODIFIED_DT` = the run's write time), in one merge. A changed record is expired whatever its event time, and the merge re-inserts it; an unchanged one stays current and untouched; anything absent stays expired. This is how implicit deletes work for full-snapshot sources.
 - Closing at the export's time rather than the run's keeps windows honest however late the job runs: a dropped record closes at the latest moment it can have left the source, and with `output.event_time.column: __EXPORT_DATE` a re-asserted record reopens at exactly the instant its previous version closed. A per-record event time reopens it at its own, earlier date instead, and the two windows overlap.
 - A full export must be read whole, so `source.increment_anchor` is rejected under `full` at Start: the anchor would hand the merge only the records that moved, and every record the export still carries unchanged would be expired.
-- Re-run with no new data: nothing is expired and nothing merged — the watermark and the anti-filter together make the whole run a no-op. Re-running a job must never change the table.
+- Re-run with no new data: nothing is expired and nothing merged — the watermark, the export records and the anti-filter together make the whole run a no-op. Re-running a job must never change the table.
 - **Full + delta feeds** from one source run as two tasks into the same Silver, the full one first ([08_usage.md](08_usage.md) §2).
 - SCD2 does not take this modifier (§4).
 
@@ -191,10 +213,29 @@ Every verb logs each step it commits to the target as `step_promoted` audit reco
 
 - **The record**: `name` = `step_promoted`, `total` = the target's Delta version after the step, `time_stamp` = when it was processed, `metadata` = `{"verb", "mode", "feed", "source", "version"}`. `feed` is `updates` or `deletes`; only COMPLETE_DELTA has a deletes feed.
 - **`version` groups a step.** Records with the same version are one step and are replayed together: SCD2 and UPSERT deduplicate per batch, so a step's sources applied one at a time give a different result. A step lists every source handed to the write, including one whose rows changed nothing.
-- **No change, no step.** A skipped write (FULL with empty or older input), a rerun with nothing new, and an export a newer one superseded leave no record.
+- **No change, no step.** A skipped write (FULL with empty or older input), a rerun with nothing new, and an export a newer one superseded leave no `step_promoted` record.
 - **Written as soon as the step commits**, not at the end of the run. A run that fails partway leaves records for the steps it finished and none for the rest; a COMPLETE_DELTA snapshot whose deletes never ran is half-applied and has none.
 - **Code and config**: each record carries `__flame_version`, and its `__task_run_id` leads to the run's `pipeline_start` record, whose metadata holds the task's parameters.
 - **State means current rows.** The recipe rebuilds the rows current on that date, not the history before the `REPLACE`. A target with no `REPLACE` step lists every step since its first, so the list can be long.
+
+### Export records
+
+`step_promoted` lists changes. A second event, `export_processed`, lists what a step **took**, so an export that changed nothing has one too. Watermark reads use it (§5).
+
+| Field | Holds |
+|---|---|
+| `total`, `metadata.version` | the target's Delta version after the step |
+| `metadata.export_date` | the export's `__EXPORT_DATE` |
+| `metadata.source_table` | the table it was read from; `null` for a file origin |
+| `metadata.sources` | the `__SOURCE` values it came from |
+| `metadata.table_id` | the target's Delta table id |
+
+`export_skipped` names the `export_date` and `source_table` a run left out.
+
+- **A dropped and recreated target** has a new table id, so it starts with no records and takes every export again.
+- **A restored target** ignores the records written after the version it went back to, so those exports are promoted again. A restore by timestamp names no version, so every record before it is ignored; the exports read again change nothing.
+- **Deleting rows from a target doesn't clear its records.** The table id stays the same, so the next run still skips the exports those rows came from. To load a target again from the start, drop it.
+- **Never delete audit rows to reload an export**: they are the evidence of what ran. Without its records a run falls back to the watermark alone. It loses no data, but it applies the deletes of unchanged exports again, which moves `__LAST_MODIFIED_DT` and logs their steps a second time.
 
 ### The state on a date
 
@@ -259,7 +300,7 @@ SELECT coalesce(
 
 Restore with `RESTORE TABLE <target> TO VERSION AS OF <restore_version>`. A NULL means the run created the table: drop it instead. What a restore does not undo:
 
-- **The next run, by increment strategy.** `watermark` and `delta_read` follow the target, so the next run reads every later step again, the bad source included; fix or remove it in Bronze first. `full_read` reads the source table whole again. `checkpoint` has already moved past those steps: the next run does not read them again, and they stay missing until the checkpoint is reset.
+- **The next run, by increment strategy.** `watermark` and `delta_read` follow the target, so the next run reads every later step again, the bad source included; fix or remove it in Bronze first. The export records of the steps rolled back no longer count. `full_read` reads the source table whole again. `checkpoint` has already moved past those steps: the next run does not read them again, and they stay missing until the checkpoint is reset.
 - **Bronze** still holds the source's rows.
 - **Downstream tables** keep the data they already took from the target.
 

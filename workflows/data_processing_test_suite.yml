@@ -12,6 +12,10 @@ resources:
           run_job_task:
             job_id: ${resources.jobs.complete_delta_csv_test.id}
 
+        - task_key: complete_delta_csv_deletes_test
+          run_job_task:
+            job_id: ${resources.jobs.complete_delta_csv_deletes_test.id}
+
         - task_key: upsert_csv_test
           run_job_task:
             job_id: ${resources.jobs.upsert_csv_test.id}

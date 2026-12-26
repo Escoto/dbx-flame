@@ -18,7 +18,7 @@ Task 2 starts when task 1 is complete.
 | 1. `landing_to_bronze_site` | Only the new CSV files in `raw/inbound/SITE/` | APPEND: adds each export to `bronze.SITE` |
 | 2. `bronze_to_silver_site` | Only the rows that task 1 added | FULL: replaces `silver.SITE` with the newest export |
 
-The job uses dbx-flame `0.1.0` from PyPI. Do not change the version without a review.
+The job uses dbx-flame `0.3.0` from PyPI. Do not change the version without a review.
 
 ## Try it
 

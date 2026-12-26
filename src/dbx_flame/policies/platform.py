@@ -28,6 +28,7 @@ class PlatformPolicy(StrEnum):
     EVENT_TIME_INVALID = "event_time_invalid"  # every compared date is present and parses
     MALFORMED_TABLE = "malformed_table"  # a source table carries all or none of our metadata
     UNSTAMPED_TABLE = "unstamped_table"  # only a full or delta read stamps a foreign table
+    UNVERSIONED_SOURCE = "unversioned_source"  # a watermark read pins a version; a view has none
     STAMPED_TABLE = "stamped_table"  # a full or delta read never re-stamps exports we hold
     EXPORT_ROW_COUNT_MISMATCH = "export_row_count_mismatch"  # a file holds its version's rows
 

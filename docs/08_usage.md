@@ -25,17 +25,23 @@ step, and the traps that a valid config doesn't rule out. The parameters themsel
 | | | `checkpoint` · `watermark` | SCD2 | ✅ | History of changes; deletes stay |
 | | | `watermark` | COMPLETE_DELTA, `snapshot_scope: delta` | ✅ | Replays every export in order, whole or partial. Keys an export omits stay current; only a deletes feed retires them |
 | | | `watermark` + `increment_anchor` | COMPLETE_DELTA, `snapshot_scope: delta` | ✅ | Reads only rows whose `__ANCHOR_DT` moved, so a full feed resent unchanged costs nothing |
+| | | `watermark` + `increment_anchor` | SCD2 | ✔️ | The same history, read only from rows whose `__ANCHOR_DT` moved |
+| | | `checkpoint` | APPEND | ✔️ | Adds the rows of every export: no keys, no current state |
 | | | `watermark` | COMPLETE_DELTA, `snapshot_scope: full` | ⚠️ | Only over a Bronze that holds whole exports (§2) |
 | | | `watermark` + `increment_anchor` | COMPLETE_DELTA, `snapshot_scope: full` | ❌ | Reads only the rows that moved; every other one would be retired |
+| | | `watermark` | APPEND · FULL · UPSERT | ❌ | These verbs follow a checkpoint |
+| | | `checkpoint` | COMPLETE_DELTA | ❌ | Replay must see every export, so it follows the watermark |
 | | | `full_read` · `delta_read` | any | ❌ | Would stamp every export it already holds again |
 | Inbound → Silver | Files (csv, json) | `checkpoint` | FULL · UPSERT | ⚠️ | Current state only, safe in a backlog: the newest export, or the newer row per key, wins. Skips Bronze, so no original record is kept. Prefer landing it in Bronze first |
 | | | `checkpoint` | SCD2 | ⚠️ | Each batch keeps only the latest version per key: in a backlog, the exports in between never reach the history |
 | | | `watermark` · `full_read` · `delta_read` | any | ❌ | Auto Loader only resumes from its checkpoint |
 | | | — | COMPLETE_DELTA | ❌ | Replays exports from a table: land the files in Bronze first |
-| External table → Silver | A table we didn't create | `full_read` | UPSERT · SCD2 · COMPLETE_DELTA | ⚠️ | Skips Bronze, so no original record is kept. Prefer landing it in Bronze first |
+| External table → Silver | A table we didn't create | `full_read` | FULL · UPSERT · SCD2 · COMPLETE_DELTA | ⚠️ | Skips Bronze, so no original record is kept. Prefer landing it in Bronze first |
 | | | `delta_read` | UPSERT · SCD2 · COMPLETE_DELTA (`snapshot_scope: delta`) | ⚠️ | Same, and deletes never reach Silver |
 | | | `delta_read` | COMPLETE_DELTA, `snapshot_scope: full` | ❌ | Each read is partial: every row it lacks would be retired |
 | | | `delta_read` + a deletes table | COMPLETE_DELTA | ❌ | Land the deletes feed in Bronze with its own `full_read` task, then apply it from there |
+| | | `delta_read` | FULL | ❌ | Would replace the table with only the changed rows |
+| | | `checkpoint` · `watermark` | any | ❌ | It carries no `__EXPORT_DATE` to follow |
 
 ## 2. Notes on every row
 
@@ -49,6 +55,19 @@ step, and the traps that a valid config doesn't rule out. The parameters themsel
   watermark, SCD2 or COMPLETE_DELTA holds only part of each export, and every row it lacks
   is retired. Start rejects the single-task combinations; across two tasks it is yours to
   configure (gh #36).
+- **A watermark read takes each export once**, also when the export changed nothing: the audit
+  table records what a target took, and the next run skips it
+  ([03_write_verbs.md](03_write_verbs.md#exports-the-target-already-took)). The job therefore
+  needs `SELECT` on the audit table.
+- **A watermark read needs a plain table as its source.** The framework refuses a view. Don't put
+  a row filter or a column mask on a Bronze table either: Databricks has no time travel on
+  such a table, so the read fails. Mask in the Gold views.
+- **Exports must land in order, in the deletes table too.** One that lands after a newer export
+  of its table was taken is never read, even when the newer one changed nothing.
+- **A deletes feed needs both Bronze tasks finished first.** Make the Silver task depend on the
+  updates and the deletes task. Deletes that land after their export changed a row in Silver
+  are behind the watermark and are never read
+  ([03_write_verbs.md](03_write_verbs.md#exports-the-target-already-took), gh #12).
 - **Full + delta feeds** from the same source run as two tasks into the same Silver: the
   full task (`snapshot_scope: full`) first, then the delta task, usually anchored
   (`source.increment_anchor`) so it applies only what came after the newest full export.

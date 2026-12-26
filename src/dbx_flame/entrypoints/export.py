@@ -23,9 +23,9 @@ from dbx_flame.context.config import ExportTaskConfig, Package
 from dbx_flame.context.loader import load_config
 from dbx_flame.entrypoints.run import LOCAL, _parse_argv, _run_identity
 from dbx_flame.mechanics.columns import is_framework_column
+from dbx_flame.mechanics.versions import at_version, table_version
 from dbx_flame.observability.audit_logger import AuditLogger
 from dbx_flame.observability.kpi import Kpi
-from dbx_flame.output.mechanics import table_version
 from dbx_flame.policies.platform import PlatformPolicy, PlatformPolicyViolation, violate
 
 if TYPE_CHECKING:
@@ -156,9 +156,7 @@ def _read(spark: SparkSession, source: str, kind: tuple[str, str]) -> _Planned:
     object_type, source_format = kind
     if object_type in _VERSIONED and source_format == "DELTA":
         version = table_version(spark, source)
-        return _Planned(
-            spark.read.option("versionAsOf", version).table(source), object_type, version
-        )
+        return _Planned(at_version(spark, source, version), object_type, version)
     return _Planned(spark.table(source), object_type, None)
 
 

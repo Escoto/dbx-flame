@@ -23,10 +23,11 @@ from dbx_flame.context.config import (
 )
 from dbx_flame.context.context import Context, RunIdentity
 from dbx_flame.entrypoints.pipeline import _gate_and_write
+from dbx_flame.mechanics.versions import table_version
 from dbx_flame.output.delta.append import AppendWriter
 from dbx_flame.output.delta.full import FullWriter
 from dbx_flame.output.delta.upsert import UpsertWriter
-from dbx_flame.output.mechanics import schema_auto_merge, table_version
+from dbx_flame.output.mechanics import schema_auto_merge
 from dbx_flame.pipelines.enrichment import _record_hash
 from dbx_flame.policies.platform import PlatformPolicyViolation
 
@@ -81,7 +82,10 @@ def _rows(spark, database):
 
 def _people(spark, rows, schema=PEOPLE, source="FILE:/in/people.csv"):
     """People rows as a writer receives them: provenance is stamped where data enters."""
-    return _hashed(spark.createDataFrame(rows, schema).withColumn("__SOURCE", F.lit(source)))
+    stamped = spark.createDataFrame(rows, schema).withColumn("__SOURCE", F.lit(source))
+    if "__EXPORT_DATE" not in stamped.columns:
+        stamped = stamped.withColumn("__EXPORT_DATE", F.lit(datetime(2026, 1, 1, 12)))
+    return _hashed(stamped)
 
 
 def _hashed(df):

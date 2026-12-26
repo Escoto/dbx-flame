@@ -40,7 +40,9 @@ dbx_flame/
 │   │   ├── audit_logger.py          #   buffered logger → `monitoring_{env}`.audit.flame_logs
 │   │   └── kpi.py                   #   KPI event helpers
 │   ├── mechanics/
-│   │   └── columns.py               #   which columns are the framework's (__ prefix)
+│   │   ├── columns.py               #   which columns are the framework's (__ prefix)
+│   │   ├── exports.py               #   which exports a target already took, from each source table
+│   │   └── versions.py              #   a table's Delta version, and a read pinned to one
 │   └── entrypoints/
 │       ├── run.py                   #   ingest entry point: params → Context → layers 2..5
 │       ├── pipeline.py              #   drives the configured origin into the configured verb
@@ -122,7 +124,7 @@ class SourcePipeline(Protocol):
 
 - A "batch" here is simply the DataFrame in hand — an updates batch or a deletes batch; there is no wrapper type. `read` returns the updates; where a verb supports a deletes feed, `read_deletes` returns it (or `None`).
 - File origins return an Auto Loader streaming DataFrame (`availableNow` semantics applied at write time); `sas` returns a batch-per-file iterator internally but exposes the same downstream flow.
-- `table` origin supports four increment strategies; the verb declares its default and Start accepts another only where both the verb and the origin declare it: `checkpoint` (Spark streaming from the source table — the default for SCD2/APPEND/FULL/UPSERT), `watermark` (`__EXPORT_DATE > max(target.__EXPORT_DATE)` — the default for COMPLETE_DELTA) `full_read` (the whole table as one batch, for a table we didn't create, stamped with `Context.read_time`) and `delta_read` (only the rows of such a table whose `source.anchor_dt` column is past `max(target.__ANCHOR_DT)`, stamped the same way). Before reading, it checks the table carries all of our provenance or none of it, and that only a full or delta read meets one with none ([02_config_schema.md](02_config_schema.md)). It also exposes the optional **deletes feed** as a second DataFrame.
+- `table` origin supports four increment strategies; the verb declares its default and Start accepts another only where both the verb and the origin declare it: `checkpoint` (Spark streaming from the source table — the default for SCD2/APPEND/FULL/UPSERT), `watermark` (`__EXPORT_DATE > max(target.__EXPORT_DATE)`, less the exports the audit log shows were already taken — the default for COMPLETE_DELTA), `full_read` (the whole table as one batch, for a table we didn't create, stamped with `Context.read_time`) and `delta_read` (only the rows of such a table whose `source.anchor_dt` column is past `max(target.__ANCHOR_DT)`, stamped the same way). Before reading, it checks the table carries all of our provenance or none of it, and that only a full or delta read meets one with none ([02_config_schema.md](02_config_schema.md)). It also exposes the optional **deletes feed** as a second DataFrame.
 - **Pre-processors**: `source.preprocessors` is an ordered list of names resolved against a registry:
 
 ```python
@@ -176,6 +178,7 @@ class Writer(Protocol):
 ## 4. Observability
 
 - `AuditLogger` writes the audit contract (`` `monitoring_{env}`.`audit`.`flame_logs` ``, fixed schema, clustered by `catalog`, `schema`, `table`, auto-created) and **buffers** entries, flushing per stage transition and on any failure so a crash cannot lose the trail. Every entry is also printed to the driver log as it is logged, so a run whose flush never lands still leaves its trail there. Each run records `promotion_start` with the target's Delta version before any data moves: the version to restore when a failure is beyond what a retry repairs. API: `info/warning/error(name, source, description, total)`, plus `kpi(name, total, description)` for the named KPI events dashboards query.
+- A watermark read is the one place the framework acts on its own trail: it reads the target's `export_processed` records to skip the exports already taken ([03_write_verbs.md](03_write_verbs.md#exports-the-target-already-took)). The job's identity therefore needs `SELECT` on the audit table, not only `MODIFY`.
 - Errors always **raise**; logging never swallows control flow.
 
 ## 5. Error handling model
@@ -186,6 +189,7 @@ class Writer(Protocol):
 | Unknown origin / verb | Config validation error (enum) |
 | Source table missing (table origin) | `RuntimeError` before any write |
 | Source table's provenance doesn't fit the strategy (table origin) | `PlatformPolicyViolation` (`malformed_table`, `unstamped_table` or `stamped_table`) before any read |
+| A watermark read's source is a view (table origin) | `PlatformPolicyViolation` (`unversioned_source`) before any read |
 | Target absent + empty incoming schema | Error — there is nothing to define the table from |
 | Cast silent-NULL detected | `PlatformPolicyViolation` (`cast_silent_null`) with one example value per column |
 | `error`-criticality check failed | `PolicyViolation` after all checks evaluated |

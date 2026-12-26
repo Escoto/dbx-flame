@@ -33,8 +33,8 @@ Provider files ──► Inbound volume ──► BRONZE ──► SILVER ──
   Ask whether it has a real modification date (a DATE or TIMESTAMP column). With one, a
   large table can be read by its changes instead (`source.increment_strategy: delta_read`,
   `source.anchor_dt.column: <that column>`), but deletes and back-dated changes are then
-  invisible; without one, history re-versions every row on every read (see
-  `docs/08_usage.md`).
+  invisible. Without one, keep `full_read`: a row that didn't change opens no new version
+  (see `docs/08_usage.md`).
 
 ## 2. Ask these questions
 
@@ -120,8 +120,12 @@ B. `docs/03_write_verbs.md` §5–6 has worked examples you can reuse.
 ## 5. Nuances to check before proposing
 
 - **Exports must arrive in order.** Silver reads only exports newer than what it already
-  holds; a late export is never read and has to be reloaded by hand. A split export must
+  holds; a late export is never read and has to be reloaded by hand. The same goes for the deletes table. A split export must
   carry the same timestamp on every part and arrive in the same run.
+- **Deletes feed:** the Silver task waits for **both** Bronze tasks (`depends_on`). Deletes
+  that land after Silver took their export can be lost.
+- **`complete_delta` reads a plain Bronze table:** not a view, and without a row filter or a
+  column mask. Mask in the Gold views.
 - **Pile-ups:** `full` and `complete_delta` full scope apply only the newest waiting export
   (the others stay in Bronze). `scd2` keeps only the newest version per key.
   `complete_delta` delta scope replays them all.
