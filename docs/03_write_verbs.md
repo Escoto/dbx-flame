@@ -118,7 +118,7 @@ Note: SCD2 collapses to *latest per key within the processed increment* (step 2)
 - **Requires**: table origin (`source.table` = updates table), `output.keys`, `output.event_time.column`.
 - **Optional**: deletes feed (§7), `output.dedup.*` (applied per snapshot), `output.snapshot_scope` (§6).
 - **Increments**: watermark — only source rows with `__EXPORT_DATE > max(target.__EXPORT_DATE)` (a typed timestamp comparison, not a string one; the watermark defaults to 1900-01-01 when the target is empty or absent), less the exports it already took ([below](#exports-the-target-already-took)). `source.increment_anchor: true` swaps `__EXPORT_DATE` for `__ANCHOR_DT`, the per-record date Bronze stamped; not with `snapshot_scope: full` (§6). Or `full_read`: each run is one complete snapshot, and the deletes table, if any, shares its stamp. Or `delta_read`, under `snapshot_scope: delta` only: each run is one partial snapshot. Under `snapshot_scope: full` the source must hold whole exports ([08_usage.md](08_usage.md) §2).
-- **Ordering contract**: exports must reach Silver in order. One that lands after a newer export was promoted is behind the watermark and is never read; reloading it is a manual step. The file-name timestamp is a snapshot's only identity, so an export split across files must stamp every part identically and deliver them all to the same run: parts with different stamps are separate exports (under `snapshot_scope: full` the last one supersedes the rest), and a part that arrives after its siblings were promoted sits on the watermark and is skipped.
+- **Ordering contract**: exports must reach Silver in order. One that lands after a newer export of its table was taken is never read, even when the newer one changed nothing; reloading it is a manual step. The file-name timestamp is a snapshot's only identity, so an export split across files must stamp every part identically and deliver them all to the same run: parts with different stamps are separate exports (under `snapshot_scope: full` the last one supersedes the rest), and a part that arrives after its siblings were promoted sits on the watermark and is skipped.
 
 **Algorithm**:
 
@@ -131,7 +131,7 @@ Note: SCD2 collapses to *latest per key within the processed increment* (step 2)
 
 An export that changes nothing writes no row, so the watermark doesn't pass it. Each step therefore also leaves one `export_processed` audit record for every export it took from each source table, changed rows or not (§8). A watermark read looks up its pending exports in those records, skips the ones already taken, and logs each as `export_skipped`. The check reads the pending `__EXPORT_DATE`s of each feed and runs one audit query; a task with a deletes feed makes it twice, once per feed it reads.
 
-**A run reads one version of each source table.** Its first read pins the table's current Delta version, and the policy checks, the merge and the audit records all read that version. An export that lands in Bronze while Silver runs is neither merged nor recorded: the next run takes it whole. A view has no version to pin, so a watermark read refuses one (`unversioned_source`); name the table behind it.
+**A run reads one version of each source table.** Its first read pins the table's current Delta version, and the policy checks, the merge and the audit records all read that version. An export that lands in Bronze while Silver runs is neither merged nor recorded: the next run takes it whole. A view has no version to pin, so a watermark read refuses one (`unversioned_source`); name the table behind it. A table with a row filter or a column mask can't be read at a version either: [Databricks has no time travel on it](https://docs.databricks.com/aws/en/data-governance/unity-catalog/filters-and-masks/), so keep both off the tables a watermark read uses.
 
 With a deletes feed, an export is two sets of rows that can reach Silver in different runs:
 
@@ -141,10 +141,11 @@ With a deletes feed, an export is two sets of rows that can reach Silver in diff
 | What lands late | Result |
 |---|---|
 | Updates, after the deletes of their export | Promoted, with those deletes applied again behind them, so a deleted key doesn't come back |
-| Deletes, after the updates of their export, and nothing changed a row since | Applied |
+| Deletes, after the updates of their export, while no row changed and no newer deletes were taken since | Applied |
+| Deletes, after the deletes of a newer export were taken | **Never read**: skipped, and logged as `export_skipped` (gh #12) |
 | Deletes, after that export or a newer one changed a row | **Never read**: the watermark has passed them (gh #12) |
 
-Because of the last case, run Silver only after both Bronze tasks have finished.
+Because of the last two cases, run Silver only after both Bronze tasks have finished, and land the exports of each table in order.
 
 Under `snapshot_scope: full`, a delete older than the newest full export is superseded and never applied. While that export changes no row, each run reads it again to keep it that way; no row of the target changes.
 
